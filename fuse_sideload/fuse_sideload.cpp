@@ -57,8 +57,13 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <android-base/stringprintf.h>
@@ -71,28 +76,57 @@ static constexpr uint64_t EXIT_FLAG_ID = FUSE_ROOT_ID + 2;
 static constexpr int NO_STATUS = 1;
 static constexpr int NO_STATUS_EXIT = 2;
 
+// Cache up to 16 MiB of sideload blocks in RAM and prefetch sequentially ahead
+// over USB so decompression/flashing overlaps with USB transfer.
+static constexpr size_t kTargetCacheBytes = 16 * 1024 * 1024;
+static constexpr size_t kMinCacheSlots = 16;
+static constexpr size_t kMaxCacheSlots = 256;
+static constexpr uint32_t kPrefetchWindow = 16;
+
 using SHA256Digest = std::array<uint8_t, SHA256_DIGEST_LENGTH>;
+
+struct CacheSlot {
+  uint32_t block = UINT32_MAX;
+  uint64_t last_used = 0;
+  bool valid = false;
+};
 
 struct fuse_data {
   android::base::unique_fd ffd;  // file descriptor for the fuse socket
 
-  FuseDataProvider* provider;  // Provider of the source data.
+  FuseDataProvider* provider = nullptr;  // Provider of the source data.
 
-  uint64_t file_size;  // bytes
+  uint64_t file_size = 0;  // bytes
 
-  uint32_t block_size;   // block size that the adb host is using to send the file to us
-  uint32_t file_blocks;  // file size in block_size blocks
+  uint32_t block_size = 0;   // block size that the adb host is using to send the file to us
+  uint32_t file_blocks = 0;  // file size in block_size blocks
 
-  uid_t uid;
-  gid_t gid;
-
-  uint32_t curr_block;  // cache the block most recently read from the host
-  uint8_t* block_data;
-
-  uint8_t* extra_block;  // another block of storage for reads that span two blocks
+  uid_t uid = 0;
+  gid_t gid = 0;
 
   std::vector<SHA256Digest>
       hashes;  // SHA-256 hash of each block (all zeros if block hasn't been read yet)
+
+  // Multi-block LRU cache + dedicated USB prefetch I/O thread
+  size_t cache_slots = 0;
+  std::vector<uint8_t> cache_storage;
+  std::vector<CacheSlot> slots;
+  std::unordered_map<uint32_t, size_t> block_to_slot;
+  uint64_t lru_clock = 0;
+
+  std::vector<uint8_t> reply_buf;  // staging buffer for handle_read (main thread only)
+
+  std::mutex mu;
+  std::condition_variable io_cv;
+  std::condition_variable reply_cv;
+  bool stop_io = false;
+  bool has_demand = false;
+  uint32_t demand_block = 0;
+  int demand_error = 0;
+  bool demand_done = false;
+  uint32_t prefetch_anchor = 0;
+  bool prefetch_enabled = false;
+  std::thread io_thread;
 };
 
 static void fuse_reply(const fuse_data* fd, uint64_t unique, const void* data, size_t len) {
@@ -223,56 +257,184 @@ static int handle_release(void* /* data */, fuse_data* /* fd */, const fuse_in_h
   return 0;
 }
 
-// Fetch a block from the host into fd->curr_block and fd->block_data.
-// Returns 0 on successful fetch, negative otherwise.
-static int fetch_block(fuse_data* fd, uint64_t block) {
-  if (block == fd->curr_block) {
-    return 0;
-  }
-
+// Fetch a block from the host into |out_buf| and verify its SHA-256 invariant.
+// Called exclusively by io_thread_main (single owner of fd->provider).
+static int fetch_block_from_provider(fuse_data* fd, uint32_t block, uint8_t* out_buf) {
   if (block >= fd->file_blocks) {
-    memset(fd->block_data, 0, fd->block_size);
-    fd->curr_block = block;
+    memset(out_buf, 0, fd->block_size);
     return 0;
   }
 
   uint32_t fetch_size = fd->block_size;
-  if (block * fd->block_size + fetch_size > fd->file_size) {
-    // If we're reading the last (partial) block of the file, expect a shorter response from the
-    // host, and pad the rest of the block with zeroes.
-    fetch_size = fd->file_size - (block * fd->block_size);
-    memset(fd->block_data + fetch_size, 0, fd->block_size - fetch_size);
+  if (static_cast<uint64_t>(block) * fd->block_size + fetch_size > fd->file_size) {
+    fetch_size = fd->file_size - (static_cast<uint64_t>(block) * fd->block_size);
+    memset(out_buf + fetch_size, 0, fd->block_size - fetch_size);
   }
 
-  if (!fd->provider->ReadBlockAlignedData(fd->block_data, fetch_size, block)) {
+  if (!fd->provider->ReadBlockAlignedData(out_buf, fetch_size, block)) {
     return -EIO;
   }
 
-  fd->curr_block = block;
-
-  // Verify the hash of the block we just got from the host.
-  //
-  // - If the hash of the just-received data matches the stored hash for the block, accept it.
-  // - If the stored hash is all zeroes, store the new hash and accept the block (this is the first
-  //   time we've read this block).
-  // - Otherwise, return -EINVAL for the read.
-
+  // Verify the hash invariant: once a block is read, future reads must match.
   SHA256Digest hash;
-  SHA256(fd->block_data, fd->block_size, hash.data());
+  SHA256(out_buf, fd->block_size, hash.data());
 
   const SHA256Digest& blockhash = fd->hashes[block];
   if (hash == blockhash) {
     return 0;
   }
 
-  for (uint8_t i : blockhash) {
-    if (i != 0) {
-      fd->curr_block = -1;
+  for (uint8_t b : blockhash) {
+    if (b != 0) {
       return -EIO;
     }
   }
 
   fd->hashes[block] = hash;
+  return 0;
+}
+
+// Insert a freshly fetched block into the LRU cache. Caller must hold fd->mu.
+static void insert_cache_block_locked(fuse_data* fd, uint32_t block, const uint8_t* data) {
+  auto it = fd->block_to_slot.find(block);
+  size_t slot_idx = 0;
+  if (it != fd->block_to_slot.end()) {
+    slot_idx = it->second;
+  } else {
+    // Find an unused slot or evict least-recently-used slot.
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < fd->cache_slots; ++i) {
+      if (!fd->slots[i].valid) {
+        slot_idx = i;
+        break;
+      }
+      if (fd->slots[i].last_used < oldest) {
+        oldest = fd->slots[i].last_used;
+        slot_idx = i;
+      }
+    }
+    if (fd->slots[slot_idx].valid) {
+      fd->block_to_slot.erase(fd->slots[slot_idx].block);
+    }
+    fd->slots[slot_idx].block = block;
+    fd->slots[slot_idx].valid = true;
+    fd->block_to_slot[block] = slot_idx;
+  }
+
+  memcpy(fd->cache_storage.data() + slot_idx * fd->block_size, data, fd->block_size);
+  fd->slots[slot_idx].last_used = ++fd->lru_clock;
+}
+
+static void io_thread_main(fuse_data* fd) {
+  std::vector<uint8_t> tmp_buf(fd->block_size);
+  for (;;) {
+    bool is_demand = false;
+    uint32_t block_to_fetch = 0;
+
+    {
+      std::unique_lock<std::mutex> lock(fd->mu);
+      fd->io_cv.wait(lock, [fd]() {
+        if (fd->stop_io || fd->has_demand) return true;
+        if (fd->prefetch_enabled) {
+          uint32_t limit = std::min<uint32_t>(fd->file_blocks,
+                                              fd->prefetch_anchor + kPrefetchWindow);
+          for (uint32_t b = fd->prefetch_anchor; b < limit; ++b) {
+            if (fd->block_to_slot.find(b) == fd->block_to_slot.end()) {
+              return true;
+            }
+          }
+        }
+        return false;
+      });
+
+      if (fd->stop_io) {
+        return;
+      }
+
+      if (fd->has_demand) {
+        is_demand = true;
+        block_to_fetch = fd->demand_block;
+        // If another prefetch already loaded it, complete immediately.
+        if (fd->block_to_slot.find(block_to_fetch) != fd->block_to_slot.end()) {
+          fd->demand_error = 0;
+          fd->has_demand = false;
+          fd->demand_done = true;
+          fd->reply_cv.notify_one();
+          continue;
+        }
+      } else if (fd->prefetch_enabled) {
+        uint32_t limit = std::min<uint32_t>(fd->file_blocks,
+                                            fd->prefetch_anchor + kPrefetchWindow);
+        bool found = false;
+        for (uint32_t b = fd->prefetch_anchor; b < limit; ++b) {
+          if (fd->block_to_slot.find(b) == fd->block_to_slot.end()) {
+            block_to_fetch = b;
+            found = true;
+            break;
+          }
+        }
+        if (!found) continue;
+      } else {
+        continue;
+      }
+    }
+
+    int err = fetch_block_from_provider(fd, block_to_fetch, tmp_buf.data());
+
+    {
+      std::lock_guard<std::mutex> lock(fd->mu);
+      if (err == 0 && block_to_fetch < fd->file_blocks) {
+        insert_cache_block_locked(fd, block_to_fetch, tmp_buf.data());
+      } else if (err != 0 && !is_demand) {
+        // Pause prefetch on transient/EOF error until next demand read.
+        fd->prefetch_enabled = false;
+      }
+      if (is_demand) {
+        fd->demand_error = err;
+        fd->has_demand = false;
+        fd->demand_done = true;
+        fd->reply_cv.notify_one();
+      }
+    }
+  }
+}
+
+// Copy [block_offset, block_offset + copy_len) from |block| into |dst|.
+static int read_cached_block(fuse_data* fd, uint32_t block, uint32_t block_offset,
+                             uint32_t copy_len, uint8_t* dst) {
+  if (block >= fd->file_blocks) {
+    memset(dst, 0, copy_len);
+    return 0;
+  }
+
+  std::unique_lock<std::mutex> lock(fd->mu);
+  auto it = fd->block_to_slot.find(block);
+  if (it == fd->block_to_slot.end()) {
+    fd->demand_block = block;
+    fd->demand_error = 0;
+    fd->demand_done = false;
+    fd->has_demand = true;
+    fd->io_cv.notify_one();
+    fd->reply_cv.wait(lock, [fd]() { return fd->demand_done || fd->stop_io; });
+    if (fd->demand_error != 0) {
+      return fd->demand_error;
+    }
+    it = fd->block_to_slot.find(block);
+    if (it == fd->block_to_slot.end()) {
+      return -EIO;
+    }
+  }
+
+  size_t slot_idx = it->second;
+  fd->slots[slot_idx].last_used = ++fd->lru_clock;
+  memcpy(dst, fd->cache_storage.data() + slot_idx * fd->block_size + block_offset, copy_len);
+
+  // Advance sequential prefetch anchor past the block just consumed.
+  if (block + 1 < fd->file_blocks) {
+    fd->prefetch_anchor = block + 1;
+    fd->prefetch_enabled = true;
+    fd->io_cv.notify_one();
+  }
   return 0;
 }
 
@@ -283,59 +445,38 @@ static int handle_read(void* data, fuse_data* fd, const fuse_in_header* hdr) {
   uint64_t offset = req->offset;
   uint32_t size = req->size;
 
-  // The docs on the fuse kernel interface are vague about what to do when a read request extends
-  // past the end of the file. We can return a short read -- the return structure does include a
-  // length field -- but in testing that caused the program using the file to segfault. (I
-  // speculate that this is due to the reading program accessing it via mmap; maybe mmap dislikes
-  // when you return something short of a whole page?) To fix this we zero-pad reads that extend
-  // past the end of the file so we're always returning exactly as many bytes as were requested.
-  // (Users of the mapped file have to know its real length anyway.)
+  if (size > fd->reply_buf.size()) {
+    fd->reply_buf.resize(size);
+  }
+
+  uint32_t block = offset / fd->block_size;
+  uint32_t block_offset = offset - (static_cast<uint64_t>(block) * fd->block_size);
+
+  if (size + block_offset <= fd->block_size) {
+    int result = read_cached_block(fd, block, block_offset, size, fd->reply_buf.data());
+    if (result != 0) return result;
+  } else {
+    uint32_t first_len = fd->block_size - block_offset;
+    int result = read_cached_block(fd, block, block_offset, first_len, fd->reply_buf.data());
+    if (result != 0) return result;
+
+    uint32_t second_len = size - first_len;
+    result = read_cached_block(fd, block + 1, 0, second_len, fd->reply_buf.data() + first_len);
+    if (result != 0) return result;
+  }
 
   fuse_out_header outhdr;
   outhdr.len = sizeof(outhdr) + size;
   outhdr.error = 0;
   outhdr.unique = hdr->unique;
 
-  struct iovec vec[3];
+  struct iovec vec[2];
   vec[0].iov_base = &outhdr;
   vec[0].iov_len = sizeof(outhdr);
+  vec[1].iov_base = fd->reply_buf.data();
+  vec[1].iov_len = size;
 
-  uint32_t block = offset / fd->block_size;
-  int result = fetch_block(fd, block);
-  if (result != 0) return result;
-
-  // Two cases:
-  //
-  //   - the read request is entirely within this block. In this case we can reply immediately.
-  //
-  //   - the read request goes over into the next block. Note that since we mount the filesystem
-  //     with max_read=block_size, a read can never span more than two blocks. In this case we copy
-  //     the block to extra_block and issue a fetch for the following block.
-
-  uint32_t block_offset = offset - (block * fd->block_size);
-
-  int vec_used;
-  if (size + block_offset <= fd->block_size) {
-    // First case: the read fits entirely in the first block.
-
-    vec[1].iov_base = fd->block_data + block_offset;
-    vec[1].iov_len = size;
-    vec_used = 2;
-  } else {
-    // Second case: the read spills over into the next block.
-
-    memcpy(fd->extra_block, fd->block_data + block_offset, fd->block_size - block_offset);
-    vec[1].iov_base = fd->extra_block;
-    vec[1].iov_len = fd->block_size - block_offset;
-
-    result = fetch_block(fd, block + 1);
-    if (result != 0) return result;
-    vec[2].iov_base = fd->block_data;
-    vec[2].iov_len = size - vec[1].iov_len;
-    vec_used = 3;
-  }
-
-  if (writev(fd->ffd, vec, vec_used) == -1) {
+  if (writev(fd->ffd, vec, 2) == -1) {
     printf("*** READ REPLY FAILED: %s ***\n", strerror(errno));
   }
   return NO_STATUS;
@@ -359,7 +500,7 @@ int run_fuse_sideload(std::unique_ptr<FuseDataProvider>&& provider, const char* 
     return -1;
   }
 
-  fuse_data fd = {};
+  fuse_data fd;
   fd.provider = provider.get();
   fd.file_size = file_size;
   fd.block_size = block_size;
@@ -377,19 +518,11 @@ int run_fuse_sideload(std::unique_ptr<FuseDataProvider>&& provider, const char* 
   fd.uid = getuid();
   fd.gid = getgid();
 
-  fd.curr_block = -1;
-  fd.block_data = static_cast<uint8_t*>(malloc(block_size));
-  if (fd.block_data == nullptr) {
-    fprintf(stderr, "failed to allocate %d bites for block_data\n", block_size);
-    result = -1;
-    goto done;
-  }
-  fd.extra_block = static_cast<uint8_t*>(malloc(block_size));
-  if (fd.extra_block == nullptr) {
-    fprintf(stderr, "failed to allocate %d bites for extra_block\n", block_size);
-    result = -1;
-    goto done;
-  }
+  fd.cache_slots = std::clamp<size_t>(kTargetCacheBytes / block_size, kMinCacheSlots, kMaxCacheSlots);
+  fd.cache_storage.resize(fd.cache_slots * block_size);
+  fd.slots.resize(fd.cache_slots);
+  fd.block_to_slot.reserve(fd.cache_slots * 2);
+  fd.reply_buf.resize(block_size);
 
   fd.ffd.reset(open("/dev/fuse", O_RDWR));
   if (fd.ffd == -1) {
@@ -410,6 +543,8 @@ int run_fuse_sideload(std::unique_ptr<FuseDataProvider>&& provider, const char* 
       goto done;
     }
   }
+
+  fd.io_thread = std::thread(io_thread_main, &fd);
 
   uint8_t request_buffer[sizeof(fuse_in_header) + PATH_MAX * 8];
   for (;;) {
@@ -482,14 +617,21 @@ int run_fuse_sideload(std::unique_ptr<FuseDataProvider>&& provider, const char* 
   }
 
 done:
+  if (fd.io_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(fd.mu);
+      fd.stop_io = true;
+      fd.io_cv.notify_all();
+      fd.reply_cv.notify_all();
+    }
+    fd.io_thread.join();
+  }
+
   provider->Close();
 
   if (umount2(mount_point, MNT_DETACH) == -1) {
     fprintf(stderr, "fuse_sideload umount failed: %s\n", strerror(errno));
   }
-
-  free(fd.block_data);
-  free(fd.extra_block);
 
   return result;
 }
