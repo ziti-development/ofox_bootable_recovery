@@ -474,7 +474,14 @@ clear:
 		LOGINFO("Processing remaining twrp.flags\n");
 		// Add any items from twrp.flags that did not exist in the recovery.fstab
 		for (std::map<string, Flags_Map>::iterator mapit=twrp_flags.begin(); mapit!=twrp_flags.end(); mapit++) {
-			if (Find_Partition_By_Path(mapit->first) == NULL) {
+			// Find_Partition_By_Path() compares only the first component of
+			// the path, so it misses fstab entries such as /mnt/vendor/persist
+			bool in_fstab = false;
+			for (TWPartition* part : Partitions) {
+				if (part->Mount_Point == mapit->first)
+					in_fstab = true;
+			}
+			if (!in_fstab && Find_Partition_By_Path(mapit->first) == NULL) {
 				TWPartition* partition = new TWPartition();
 				if (partition->Process_Fstab_Line(mapit->second.fstab_line, Display_Error, NULL))
 					Partitions.push_back(partition);
