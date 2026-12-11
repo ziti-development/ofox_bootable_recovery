@@ -51,6 +51,7 @@
 #include <dirent.h>
 #include <algorithm>
 #include <android-base/properties.h>
+#include <android-base/strings.h>
 #include <update_engine/update_metadata.pb.h>
 
 #include "twcommon.h"
@@ -1059,6 +1060,12 @@ HighSpeedResult TryHighSpeedAbInstall(const std::string& package, ZipArchiveHand
 			extractor_args.push_back("--readback-for");
 			extractor_args.push_back(firmware_list);
 		}
+	}
+	// adb sideload serves the zip one block at a time over usb; more than
+	// two readers make the fuse prefetch jump between offsets
+	if (android::base::StartsWith(package, "/sideload")) {
+		extractor_args.push_back("-t");
+		extractor_args.push_back("2");
 	}
 	extractor_args.push_back("-p");
 	extractor_args.push_back(joined_names);
