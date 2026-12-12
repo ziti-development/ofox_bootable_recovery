@@ -3525,7 +3525,7 @@ bool TWPartitionManager::Rebuild_Logical_Group_For_High_Speed_Flash(
 	if (builder->GrowBlockDevicesToLiveSize(android::fs_mgr::PartitionOpener()))
 		LOGINFO("Super: raised the recorded size to the real device size\n");
 
-	// every partition we're about to flash should already be in one
+	// the partitions we're about to flash are normally already in one
 	// group -- find it off the first one that still exists in the
 	// current table
 	std::string group_name;
@@ -3537,6 +3537,17 @@ bool TWPartitionManager::Rebuild_Logical_Group_For_High_Speed_Flash(
 			break;
 		}
 	}
+	// The target slot can have no partitions at all: on Virtual A/B the
+	// other slot's group and partitions leave the metadata once an update
+	// has merged, and a full flash lays out only the slot it wrote. Then
+	// use the group the payload declares, and create it below, as
+	// update_engine does.
+	const bool declared = !declared_group_name.empty() && declared_group_size > 0;
+	if (group_name.empty() && declared) {
+		group_name = declared_group_name + slot_suffix;
+		LOGINFO("No %s partitions in the metadata yet, using the payload's group '%s'\n",
+			slot_suffix.c_str(), group_name.c_str());
+	}
 	if (group_name.empty()) {
 		LOGINFO("Couldn't find which group these partitions belong to\n");
 		gui_print_color("error", "  ERROR: Super layout: can't tell which group these partitions belong to\n");
@@ -3544,12 +3555,12 @@ bool TWPartitionManager::Rebuild_Logical_Group_For_High_Speed_Flash(
 	}
 
 	auto* group = builder->FindGroup(group_name);
-	if (!group) {
+	if (!group && !declared) {
 		LOGINFO("Group '%s' not found in metadata\n", group_name.c_str());
 		gui_print_color("error", "  ERROR: Super layout: group not found in the Super metadata\n");
 		return false;
 	}
-	uint64_t group_max_size = group->maximum_size();
+	uint64_t group_max_size = group ? group->maximum_size() : declared_group_size;
 
 	// everything above is read-only; nothing has been touched yet, so these
 	// checks can still bail out for free
