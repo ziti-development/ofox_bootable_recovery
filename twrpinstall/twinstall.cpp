@@ -50,6 +50,7 @@
 #include <linux/fs.h>
 #include <dirent.h>
 #include <algorithm>
+#include <chrono>
 #include <android-base/properties.h>
 #include <android-base/strings.h>
 #include <update_engine/update_metadata.pb.h>
@@ -1260,8 +1261,35 @@ HighSpeedResult TryHighSpeedAbInstall(const std::string& package, ZipArchiveHand
 }
 // ---------------------------------------------------------------------
 
+using FlashClock = std::chrono::steady_clock;
+
+static double Secs_Since(FlashClock::time_point from) {
+	return std::chrono::duration<double>(FlashClock::now() - from).count();
+}
+
+static std::string Flash_Time_Str(double secs) {
+	char buf[32];
+	if (secs < 60)
+		snprintf(buf, sizeof(buf), "%.1fs", secs);
+	else
+		snprintf(buf, sizeof(buf), "%dm %02ds", (int) secs / 60, (int) secs % 60);
+	return buf;
+}
+
+static void Print_Flash_Summary(bool ok, double verify, double flash, double post, double total) {
+	gui_print_color("highlight", "Flash time%s\n", ok ? "" : " (failed)");
+	if (verify >= 0.05)
+		gui_print("  Verify:  %s\n", Flash_Time_Str(verify).c_str());
+	gui_print("  Flash:   %s\n", Flash_Time_Str(flash).c_str());
+	if (post >= 0.05)
+		gui_print("  Scripts: %s\n", Flash_Time_Str(post).c_str());
+	gui_print("  Total:   %s\n", Flash_Time_Str(total).c_str());
+}
+
 int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
 {
+  const FlashClock::time_point install_start = FlashClock::now();
+  double verify_secs = 0;
   int ret_val, zip_verify = 1, unmount_system = 1, reflashtwrp = 0, unmount_vendor = 1;
   bool run_rom_scripts = false;
 
@@ -1288,10 +1316,12 @@ int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
 
 		if (check_for_digest) {
 			gui_msg("check_for_digest=Checking for Digest file...");
+			const FlashClock::time_point digest_start = FlashClock::now();
 			if (*path != '@' && !twrpDigestDriver::Check_File_Digest(Full_Filename)) {
 				LOGERR("Aborting zip install: Digest verification failed\n");
 				return INSTALL_CORRUPT;
 			}
+			verify_secs += Secs_Since(digest_start);
 		}
 	}
     }
@@ -1320,7 +1350,9 @@ int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
 		}
 		LOGINFO("%zu key(s) loaded from %s\n", loaded_keys.size(), CERTIFICATE_ZIP_FILE);
 
+		const FlashClock::time_point sig_start = FlashClock::now();
 		ret_val = verify_file(package.get(), loaded_keys, std::bind(&DataManager::SetProgress, std::placeholders::_1));
+		verify_secs += Secs_Since(sig_start);
 		if (ret_val != VERIFY_SUCCESS) {
 			LOGINFO("Zip signature verification failed: %i\n", ret_val);
 			gui_err("verify_zip_fail=Zip signature verification failed!");
@@ -1375,8 +1407,7 @@ int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
    }
    // DJ9
 
-  time_t start, stop;
-  time(&start);
+  const FlashClock::time_point flash_start = FlashClock::now();
 
   std::string update_binary_name(UPDATE_BINARY_NAME);
   ZipEntry64 update_binary_entry;
@@ -1474,8 +1505,8 @@ int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
 		}
    }
 
-  time(&stop);
-  int total_time = (int) difftime(stop, start);
+  const double flash_secs = Secs_Since(flash_start);
+  const FlashClock::time_point post_start = FlashClock::now();
 
   if (ret_val == INSTALL_CORRUPT)
     {
@@ -1526,7 +1557,6 @@ int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
       	DataManager::SetValue(FOX_RUN_SURVIVAL_BACKUP, 0);
       
      } // end of OTA stuff
-    LOGINFO("Install took %i second(s).\n", total_time);
    }
 
    if (ret_val == INSTALL_SUCCESS)
@@ -1546,6 +1576,10 @@ int TWinstall_zip(const char *path, int *wipe_cache, bool check_for_digest)
    	DataManager::SetValue("found_fox_overwriting_rom", "0");
    	TWFunc::Fox_Property_Set("found_fox_overwriting_rom", "");
    }
+
+  if (DataManager::GetIntValue(FOX_INSTALL_PREBUILT_ZIP) != 1)
+    Print_Flash_Summary(ret_val == INSTALL_SUCCESS, verify_secs, flash_secs,
+			Secs_Since(post_start), Secs_Since(install_start));
 
   return ret_val;
 }
